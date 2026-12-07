@@ -9,6 +9,7 @@ interference.
 
 import argparse
 import atexit
+import fcntl
 import fnmatch
 import hashlib
 import io
@@ -110,6 +111,19 @@ auto_expose_path = true
 # The paranoid level ignores this global flag either way — paranoid only
 # exposes the GPU when its own fragment sets expose_gpu = true.
 # expose_gpu = true
+
+# Allow rootless podman inside the bwrap sandbox. bwrap sets no_new_privs
+# and maps a single uid, so podman runs with its single-uid mapping (empty
+# /etc/subuid + /etc/subgid inside the sandbox): images whose files belong
+# to several uids get them owned by the container root, and USER switching
+# inside containers does not work. Images persist per agent under
+# ~/.agent-sandbox/containers/<agent>/. Turns the Landlock fence OFF
+# (Landlock forbids the mounts a container runtime needs) — the sandbox is
+# then bwrap-only. Ignored at paranoid and any unshare_net level.
+# containers = false
+# Storage driver for those containers: "overlay" (default) or "vfs" (slower,
+# use it if overlay mounts fail on your kernel/filesystem).
+# container_storage_driver = "overlay"
 
 # Expose the local X11 display for image paste (also on Xwayland).
 # Disabled when security.unshare_net is true. X11 access includes desktop
@@ -3442,6 +3456,13 @@ def build_bwrap_cmd(config: dict, project_dir: Path,
     if lince_lab_sock.exists():
         cmd += ["--bind", str(lince_lab_sock), str(lince_lab_sock)]
 
+    # --- 10e. Nested rootless podman ([sandbox].containers) -------------------
+    container_env: list[str] = []
+    if containers_enabled(config):
+        store = acquire_container_store(agent_id or agent_name)
+        container_mounts, container_env = container_bwrap_args(sandbox, store)
+        cmd += container_mounts
+
     if mask_mount_points:
         if project_pins:
             cmd += mask_mount_args(mask_mount_points, project, project_pins=project_pins)
@@ -3514,6 +3535,8 @@ def build_bwrap_cmd(config: dict, project_dir: Path,
     cmd += ["--setenv", "GOMODCACHE", f"{home}/.go/pkg/mod"]
     cmd += ["--setenv", "UV_CACHE_DIR", f"{home}/.uv-cache"]
     cmd += ["--setenv", "UV_TOOL_DIR", f"{home}/.uv-tools"]
+    # Before the user env blocks below, so [env.extra] can still override.
+    cmd += container_env
 
     # bwrap's user namespace remaps root UID → 65534 (nobody), so SSH's
     # safe.c rejects system config files owned by "nobody".  Instruct git
@@ -4406,6 +4429,9 @@ def landlock_plan(config: dict, sandbox_level: str | None,
     sec = config.get("security", {})
     if not sec.get("landlock", True):
         return None
+    # Landlock forbids mount(2), which the nested container runtime needs.
+    if containers_enabled(config):
+        return None
     if sandbox_level == "permissive":
         return None
     if sys.platform != "linux":
@@ -4861,6 +4887,10 @@ def cmd_run(args, agent_extra: list[str], *, dashboard_dir: Path | None = None,
     # Ensure git wrapper exists (only needed for bwrap backend)
     if backend == "agent-sandbox" and config.get("security", {}).get("block_git_push", True):
         ensure_git_wrapper()
+
+    if containers_enabled(config) and backend != "agent-sandbox":
+        print(f"containers: [sandbox] containers is only supported by the agent-sandbox (bwrap) "
+              f"backend; ignored with backend '{backend}'", file=sys.stderr)
 
     # Logging
     log_conf = config.get("logging", {})
@@ -5599,6 +5629,14 @@ def cmd_run(args, agent_extra: list[str], *, dashboard_dir: Path | None = None,
     # only); normal = fs + net-when-proxy-active; permissive = off. Host-side
     # I7 gate: paranoid requires the Landlock fence unless explicitly opted
     # out via [security] landlock = false.
+    # [sandbox].containers trades the Landlock fence for nested podman; the
+    # paranoid level (and any unshare_net level) fails closed on Landlock and
+    # has no network for image pulls, so it never inherits the global opt-in.
+    if containers_enabled(config) and (sandbox_level == "paranoid" or unshare_net):
+        config["sandbox"]["containers"] = False
+        print("containers: disabled at paranoid / unshare_net levels "
+              "([sandbox] containers is ignored there)", file=sys.stderr)
+
     landlock_abi = _landlock_probe_capped()
     landlock = landlock_plan(
         config, sandbox_level, unshare_net,
@@ -5754,6 +5792,8 @@ def cmd_run(args, agent_extra: list[str], *, dashboard_dir: Path | None = None,
         print("  filesystem  read-only root, writable project dir")
     if config.get("sandbox", {}).get("expose_gpu", True):
         print(f"  gpu         exposed (/dev/nvidia*, /dev/dri) — #280 opt-in")
+    if containers_enabled(config):
+        print("  containers  podman (rootless, single-uid mapping) — landlock off")
     print(f"  network     enabled")
     if landlock is None:
         print("  landlock    off")
@@ -7866,6 +7906,130 @@ def gpu_dev_bind_args(sandbox_conf: dict) -> list[str]:
         if os.path.exists(gp):
             args += ["--dev-bind-try", gp, gp]
     return args
+
+
+
+# ---------------------------------------------------------------------------
+# Nested rootless podman ([sandbox].containers)
+# ---------------------------------------------------------------------------
+# Rootless podman normally maps the /etc/subuid range through the setuid
+# `newuidmap` helper. Inside bwrap that cannot work: bwrap sets
+# no_new_privs (setuid gains nothing -> "write to uid_map failed: Operation
+# not permitted") and its user namespace maps a single uid, so a nested
+# namespace cannot map a range anyway. With empty /etc/subuid + /etc/subgid
+# podman falls back to its single-uid mapping, which needs no helper. The
+# Landlock fence must be off: Landlock forbids mount(2), and the container
+# runtime has to mount its rootfs, /proc, shm, etc.
+
+CONTAINERS_DIR = SANDBOX_DIR / "containers"
+CONTAINER_STORAGE_DRIVERS = ("overlay", "vfs")
+# Held for the lifetime of the run (the sandbox is a Popen child, so this
+# process outlives it): one podman store must never be shared by two live
+# sandboxes, each with its own runroot and mount namespace.
+_CONTAINER_STORE_LOCKS: list[int] = []
+
+
+def containers_enabled(config: dict) -> bool:
+    return bool(config.get("sandbox", {}).get("containers", False))
+
+
+def acquire_container_store(key: str) -> Path:
+    """Return a persistent per-agent podman store dir, locked for this run.
+
+    Keyed on the agent id (dashboard) or name, so images survive restarts.
+    A store already held by another live sandbox is skipped in favour of
+    ``<key>-2``, ``<key>-3``, ... (images are then pulled again there)."""
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", key) or "agent"
+    CONTAINERS_DIR.mkdir(parents=True, exist_ok=True)
+    for n in range(1, 100):
+        name = safe if n == 1 else f"{safe}-{n}"
+        fd = os.open(CONTAINERS_DIR / f"{name}.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            continue
+        _CONTAINER_STORE_LOCKS.append(fd)
+        store = CONTAINERS_DIR / name
+        (store / "storage").mkdir(parents=True, exist_ok=True)
+        return store
+    raise RuntimeError(f"no free podman store under {CONTAINERS_DIR} for '{key}'")
+
+
+def write_container_configs(store: Path, driver: str, runtime_dir: str,
+                            host_network: bool) -> tuple[Path, Path]:
+    """(Re)write the podman storage.conf + containers.conf override for a store.
+
+    Returns (storage_conf, containers_conf_override)."""
+    if driver not in CONTAINER_STORAGE_DRIVERS:
+        raise ValueError(f"[sandbox] container_storage_driver must be one of "
+                         f"{', '.join(CONTAINER_STORAGE_DRIVERS)}, got {driver!r}")
+    storage_conf = store / "storage.conf"
+    storage_conf.write_text(
+        "# Generated by agent-sandbox for [sandbox] containers = true; rewritten every run.\n"
+        "[storage]\n"
+        f'driver = "{driver}"\n'
+        f'graphroot = "{store / "storage"}"\n'
+        # The sandbox's /run/user/<uid> is a per-run tmpfs: fresh state each run.
+        f'runroot = "{runtime_dir}/containers"\n'
+        "\n"
+        # Single-uid mapping: files owned by other uids in image layers can
+        # not be chowned; keep them owned by the (fake) container root.
+        "[storage.options]\n"
+        'ignore_chown_errors = "true"\n'
+        "[storage.options.overlay]\n"
+        'ignore_chown_errors = "true"\n'
+        "[storage.options.vfs]\n"
+        'ignore_chown_errors = "true"\n',
+        encoding="utf-8")
+    containers_conf = store / "containers.conf"
+    containers_conf.write_text(
+        "# Generated by agent-sandbox for [sandbox] containers = true; rewritten every run.\n"
+        "[containers]\n"
+        # /sys/fs/cgroup is the host's, read-only: no cgroup can be created,
+        # so no cgroup-based limits either.
+        'cgroups = "disabled"\n'
+        "pids_limit = 0\n"
+        # journald is a host service; keep container logs in the store.
+        'log_driver = "k8s-file"\n'
+        + ('netns = "host"\n' if host_network else "")
+        + "\n[engine]\n"
+        'cgroup_manager = "cgroupfs"\n'
+        'events_logger = "file"\n',
+        encoding="utf-8")
+    return storage_conf, containers_conf
+
+
+def container_bwrap_args(sandbox_conf: dict, store: Path) -> tuple[list[str], list[str]]:
+    """bwrap args for nested rootless podman: (mount args, env args).
+
+    Env args must be placed after --clearenv."""
+    uid = os.getuid()
+    runtime_dir = f"/run/user/{uid}"
+    # pasta (podman's default rootless network) needs /dev/net/tun; without
+    # it, fall back to sharing the sandbox's network.
+    has_tun = os.path.exists("/dev/net/tun")
+    storage_conf, containers_conf = write_container_configs(
+        store, str(sandbox_conf.get("container_storage_driver", "overlay")),
+        runtime_dir, host_network=not has_tun)
+
+    empty = CONTAINERS_DIR / "empty-subid"
+    if not empty.exists():
+        empty.write_text("", encoding="utf-8")
+    mounts: list[str] = []
+    for subid in ("/etc/subuid", "/etc/subgid"):
+        if os.path.exists(subid):
+            mounts += ["--ro-bind", str(empty), subid]
+    mounts += ["--bind", str(store), str(store)]
+    mounts += ["--dev-bind-try", "/dev/fuse", "/dev/fuse"]
+    if has_tun:
+        mounts += ["--dev-bind-try", "/dev/net/tun", "/dev/net/tun"]
+
+    env = ["--setenv", "CONTAINERS_STORAGE_CONF", str(storage_conf),
+           "--setenv", "CONTAINERS_CONF_OVERRIDE", str(containers_conf)]
+    if "XDG_RUNTIME_DIR" not in os.environ:
+        env += ["--setenv", "XDG_RUNTIME_DIR", runtime_dir]
+    return mounts, env
 
 
 def build_learn_bwrap_cmd(

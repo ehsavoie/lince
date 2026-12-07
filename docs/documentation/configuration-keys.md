@@ -27,6 +27,8 @@ Filesystem exposure and backend selection.
 | `auto_expose_path` | bool | `true` | Auto-detect $PATH entries under $HOME and expose them read-only |
 | `expose_x11` | bool | `true` | Expose the active local X11 socket and authentication for image paste; disabled when security.unshare_net is true. Grants display access beyond the clipboard. |
 | `expose_gpu` | bool | `true` | Expose host GPU device nodes (/dev/nvidia*, /dev/dri) inside the bwrap sandbox (#280); ignored at paranoid unless the paranoid fragment itself opts in |
+| `containers` | bool | `false` | Allow rootless podman inside the bwrap sandbox (single-uid mapping, per-agent image store under ~/.agent-sandbox/containers/). Turns the Landlock fence off; ignored at paranoid / unshare_net |
+| `container_storage_driver` | `"overlay"` \| `"vfs"` | `"overlay"` | Podman storage driver used when containers = true; vfs is slower but works where overlay mounts fail |
 | `home_ro_dirs` | list[string] | `[".config/gcloud"]` | Extra home subdirectories to expose read-only (relative to $HOME) |
 | `home_rw_dirs` | list[string] | `[]` | Real home subdirectories to mount read-write (relative to $HOME); shadows any isolated toolchain cache in the same subtree (#286) |
 | `mask_mount_points` | list[string] | `[]` | Global-only mount-point directories for managed dashboard and direct agent-sandbox run/learn Linux bwrap launches when no global Config v2 file exists. A nonempty list refuses incompatible routes; [] or absent leaves masking off. Read at each start; restart running agents to apply changes. Runtime rejects local definitions and invalid paths; JSON Schema validates types only. |

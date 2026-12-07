@@ -244,6 +244,45 @@ requested masks and a requested writable bind; it does not promise hiding or
 workdir persistence. See the [Security Model](../docs/documentation/sandbox/security-model.md)
 for details.
 
+## Running containers (podman) inside the sandbox
+
+Rootless `podman` does not work in a default sandbox. It fails with:
+
+```
+newuidmap: write to uid_map failed: Operation not permitted
+Error: cannot set up namespace using "/usr/bin/newuidmap": exit status 1
+```
+
+Rootless podman maps the uid range from `/etc/subuid` into its user namespace through the setuid helper `newuidmap`. Under bubblewrap that cannot work: bwrap sets `no_new_privs` (setuid binaries gain nothing) and its user namespace maps only your own uid, so no wider range can be mapped below it. On top of that, the Landlock layer forbids `mount(2)`, which every container runtime needs.
+
+Opt in per config (global or project-local, Linux bwrap backend only):
+
+```toml
+[sandbox]
+containers = true
+# container_storage_driver = "overlay"   # or "vfs" if overlay mounts fail
+```
+
+With it, at the `normal` and `permissive` levels:
+
+- `/etc/subuid` and `/etc/subgid` read as empty inside the sandbox, so podman uses its **single-uid mapping** (container root = you) and never calls `newuidmap`.
+- A podman `storage.conf` and `containers.conf` override are generated per run and exported via `CONTAINERS_STORAGE_CONF` / `CONTAINERS_CONF_OVERRIDE`: cgroups disabled (the host `/sys/fs/cgroup` is read-only), `ignore_chown_errors`, events and container logs in files (no journald).
+- `/dev/fuse` and `/dev/net/tun` are exposed (pasta networking; without `/dev/net/tun` containers share the sandbox network).
+- Images persist in `~/.agent-sandbox/containers/<agent-id or name>/`. The store is locked for the run; a concurrent sandbox for the same agent gets `<name>-2`, `<name>-3`, ...
+- **The Landlock fence is turned off** for that agent — the sandbox is bwrap-only, as at `permissive`.
+
+The setting is ignored at `paranoid` and any level with `unshare_net = true` (Landlock is mandatory there and there is no network for image pulls), and by the seatbelt / nono backends. The host podman / docker socket is never exposed: containers run inside the sandbox, with the sandbox's filesystem view.
+
+Limitations of the single-uid mapping: files owned by several uids in an image all become owned by the container root, `USER` / `--user` switching to another uid fails, and there are no cgroup resource limits (`--memory`, `--cpus`, `--pids-limit`).
+
+Check it is active (on the host, from the project dir):
+
+```bash
+agent-sandbox run --dry-run 2>&1 | grep -E 'subuid|CONTAINERS_'
+```
+
+Inside the agent, `cat /etc/subuid` must print nothing and `echo $CONTAINERS_STORAGE_CONF` must print a path. The spawn banner shows `containers  podman (rootless, single-uid mapping) — landlock off` (agent TUIs usually clear it right away).
+
 ## Documentation
 
 | Document | Description |
@@ -277,6 +316,8 @@ for details.
 
 10. **Snapshot disk usage**: While snapshots use hardlinks for deduplication, they still consume disk space for changed files. Monitor usage with `agent-sandbox snapshot-list --all` (every project, not just the current directory) and configure `max_project_snapshots` / `max_config_snapshots` to limit growth. Because the per-project maximum is only applied to the project you run from, use `agent-sandbox snapshot-prune --all-projects` to reclaim space across the whole store, including projects you have moved or deleted.
 
+11. **Containers trade away Landlock**: `[sandbox] containers = true` (see [Running containers](#running-containers-podman-inside-the-sandbox)) turns the Landlock fence off for that agent and runs podman with a single-uid mapping only — no multi-uid images, no `USER` switching, no cgroup limits.
+
 ## Troubleshooting
 
 ### "bwrap: No permissions to creating new namespace"
@@ -303,6 +344,14 @@ home_ro_dirs = [".nvm", ".pyenv"]
 ```
 
 Note: `home_ro_dirs` only mounts the filesystem — it does not add entries to PATH. For the tool to be found, either add its `bin` directory to your host shell PATH (preferred — the sandbox will pick it up automatically) or use the full path inside the sandbox.
+
+### podman: "newuidmap: write to uid_map failed: Operation not permitted"
+
+Containers need the opt-in `[sandbox] containers = true` — see [Running containers](#running-containers-podman-inside-the-sandbox). If it still fails after enabling it:
+
+- **`cat /etc/subuid` inside the agent still prints ranges**: the setting is not applied. Check that it sits under `[sandbox]` (not `[security]`), that the agent is not running at `paranoid` / `unshare_net`, that the installed `~/.local/bin/agent-sandbox` is current (`./sandbox/update.sh` from your clone), and restart the agent.
+- **`failed to mount ... operation not permitted`**: Landlock is still active — the agent was started before the setting was enabled; restart it.
+- **overlay mount errors**: set `container_storage_driver = "vfs"`, then run `podman system reset` inside the sandbox (or delete `~/.agent-sandbox/containers/<agent>/`).
 
 ### Ctrl+C doesn't work
 

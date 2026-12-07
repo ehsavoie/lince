@@ -244,6 +244,26 @@ Static variables can also be set via `[env.extra]` for every run regardless of p
 
 ---
 
+## Containers Inside the Sandbox (podman)
+
+Rootless podman is unavailable by default. Under bwrap, `no_new_privs` keeps the setuid `newuidmap` from mapping the `/etc/subuid` range (the sandbox user namespace maps a single uid anyway), and Landlock denies the mounts a container runtime performs.
+
+`[sandbox] containers = true` (bwrap backend, `normal` / `permissive` levels) enables a **nested** rootless podman:
+
+| Aspect | Behavior |
+|--------|----------|
+| uid mapping | Single uid: `/etc/subuid` / `/etc/subgid` are masked with an empty file, so podman maps container root to your uid without `newuidmap` |
+| Filesystem view | Same as the agent: containers can only bind paths the sandbox can see; the host podman/docker socket is never exposed |
+| Landlock | **Off** for that agent (Landlock forbids `mount(2)`); containment is bwrap-only |
+| New writable path | `~/.agent-sandbox/containers/<agent-id or name>/` (image store + generated podman config), locked per run |
+| Devices | `/dev/fuse` and `/dev/net/tun` added |
+| cgroups | Disabled: no resource limits on containers |
+| `paranoid` / `unshare_net` | Setting ignored (Landlock is mandatory there) |
+
+Trust impact: the agent gains its own kernel attack surface (user namespaces, overlayfs, tun, fuse) and loses the Landlock layer, but no new view of the host — a container cannot reach any host path the sandbox does not already expose. Leave it off for agents that do not need containers.
+
+---
+
 ## What This Does NOT Protect Against
 
 | Limitation | Details |
@@ -256,6 +276,7 @@ Static variables can also be set via `[env.extra]` for every run regardless of p
 | **Tmpfs home is writable** | The `$HOME` tmpfs overlay is writable (that is how tmpfs works). The agent can create temporary files like `~/temp.txt`, but they are ephemeral and vanish when the sandbox exits. They never touch your real home directory |
 | **Credential proxy and HTTPS** | The proxy rewrites `*_BASE_URL` to `http://localhost:PORT`. All major AI SDKs support base URL overrides, so this is transparent. Custom HTTP clients that ignore `*_BASE_URL` env vars will not benefit from the proxy |
 | **Learn mode accuracy** | `strace` captures actual I/O but may miss paths checked with `access()` or `stat()` without opening. The learn sandbox is permissive, so the agent may access paths blocked in the real sandbox. Use the report as guidance, not as an exhaustive spec |
+| **Containers opt-in disables Landlock** | With `[sandbox] containers = true` the Landlock fence is off for that agent and containers run with a single-uid mapping and no cgroup limits — see [Containers Inside the Sandbox](#containers-inside-the-sandbox-podman) |
 | **Snapshot disk usage** | Snapshots use hardlinks for deduplication but still consume disk for changed files. Monitor with `agent-sandbox snapshot-list --all`, reclaim across every project with `agent-sandbox snapshot-prune --all-projects`, and configure `max_project_snapshots` / `max_config_snapshots` |
 
 ---

@@ -457,6 +457,14 @@ SANDBOX_CONFIG_SCHEMA = {
                                         "bwrap sandbox (#280); ignored at "
                                         "paranoid unless the paranoid fragment "
                                         "itself opts in", True),
+                "containers": _d(_BOOL, "Allow rootless podman inside the bwrap sandbox "
+                                        "(single-uid mapping, per-agent image store under "
+                                        "~/.agent-sandbox/containers/). Turns the Landlock "
+                                        "fence off; ignored at paranoid / unshare_net", False),
+                "container_storage_driver": _d({"type": "string", "enum": ["overlay", "vfs"]},
+                                               "Podman storage driver used when containers = true; "
+                                               "vfs is slower but works where overlay mounts fail",
+                                               "overlay"),
                 "home_ro_dirs": _d(_STR_LIST, "Extra home subdirectories to expose "
                                               "read-only (relative to $HOME)",
                                    [".config/gcloud"]),

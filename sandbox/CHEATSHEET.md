@@ -50,6 +50,7 @@ Quick reference for what the sandbox blocks and what it lets through.
 | System calls | **Allowed** | No seccomp filtering |
 | Linux capabilities | **Allowed** | Restricted by namespace, not by dropped caps |
 | DBus / PipeWire sockets | **Hidden** | `/run/user/` is fresh tmpfs |
+| Containers (podman) | **Opt-in** | `[sandbox] containers = true`: nested rootless podman, single-uid mapping, Landlock off; never at paranoid. Host podman/docker socket never exposed |
 
 ## Devices
 
@@ -59,6 +60,7 @@ Quick reference for what the sandbox blocks and what it lets through.
 | `/dev/random`, `/dev/urandom` | **Allowed** | RNG |
 | Block devices (`/dev/sda`, etc.) | **Blocked** | No direct disk access |
 | Audio, video, input devices | **Blocked** | Not mounted |
+| `/dev/fuse`, `/dev/net/tun` | **Opt-in** | Only with `[sandbox] containers = true` |
 
 ## Environment Variables
 

@@ -32,6 +32,19 @@ auto_expose_path = true
 # exposes the GPU when its own fragment sets expose_gpu = true.
 # expose_gpu = true
 
+# Allow rootless podman inside the bwrap sandbox. bwrap sets no_new_privs
+# and maps a single uid, so podman runs with its single-uid mapping (empty
+# /etc/subuid + /etc/subgid inside the sandbox): images whose files belong
+# to several uids get them owned by the container root, and USER switching
+# inside containers does not work. Images persist per agent under
+# ~/.agent-sandbox/containers/<agent>/. Turns the Landlock fence OFF
+# (Landlock forbids the mounts a container runtime needs) — the sandbox is
+# then bwrap-only. Ignored at paranoid and any unshare_net level.
+# containers = false
+# Storage driver for those containers: "overlay" (default) or "vfs" (slower,
+# use it if overlay mounts fail on your kernel/filesystem).
+# container_storage_driver = "overlay"
+
 # Expose the local X11 display for image paste (also on Xwayland).
 # Disabled when security.unshare_net is true. X11 access includes desktop
 # access beyond the clipboard; set false to omit this automatic exposure.

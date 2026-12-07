@@ -48,6 +48,9 @@ if [ -d "$CONFIG_DIR" ]; then
     echo -e "${YELLOW}Found: $CONFIG_DIR${NC}"
     echo -e "${RED}  WARNING: This contains your config and logs.${NC}"
     if confirm "  Remove entire config directory?"; then
+        # Podman stores ([sandbox] containers) hold image dirs without u+w;
+        # with the single-uid mapping they are ours, so make them deletable.
+        [ -d "$CONFIG_DIR/containers" ] && chmod -R u+rwX "$CONFIG_DIR/containers" 2>/dev/null
         rm -rf "$CONFIG_DIR"
         echo -e "${GREEN}  ✓ Removed${NC}"
     fi

@@ -49,6 +49,20 @@
           "description": "Expose host GPU device nodes (/dev/nvidia*, /dev/dri) inside the bwrap sandbox (#280); ignored at paranoid unless the paranoid fragment itself opts in",
           "default": true
         },
+        "containers": {
+          "type": "boolean",
+          "description": "Allow rootless podman inside the bwrap sandbox (single-uid mapping, per-agent image store under ~/.agent-sandbox/containers/). Turns the Landlock fence off; ignored at paranoid / unshare_net",
+          "default": false
+        },
+        "container_storage_driver": {
+          "type": "string",
+          "enum": [
+            "overlay",
+            "vfs"
+          ],
+          "description": "Podman storage driver used when containers = true; vfs is slower but works where overlay mounts fail",
+          "default": "overlay"
+        },
         "home_ro_dirs": {
           "type": "array",
           "items": {
